@@ -415,6 +415,8 @@ impl CSE {
                     | OpCode::Call { .. }
                     | OpCode::MkSeq { .. }
                     | OpCode::ArraySet { .. }
+                    | OpCode::SlicePush { .. }
+                    | OpCode::SliceLen { .. }
                     | OpCode::Cast { .. }
                     | OpCode::Truncate { .. }
                     | OpCode::MemOp { kind: _, value: _ }
@@ -422,7 +424,8 @@ impl CSE {
                     | OpCode::ToBits { .. }
                     | OpCode::ToRadix { .. }
                     | OpCode::Lookup { target: _, keys: _, results: _ }
-                    | OpCode::DLookup { target: _, keys: _, results: _ } => {}
+                    | OpCode::DLookup { target: _, keys: _, results: _ }
+                    | OpCode::Todo { .. } => {}
                      OpCode::BoxField { result: _, value: _, result_annotation: _ }
                     | OpCode::UnboxField { result: _, value: _ }
                     | OpCode::MulConst { result: _, const_val: _, var: _ } => { todo!() }

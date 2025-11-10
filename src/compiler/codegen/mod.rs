@@ -555,6 +555,7 @@ impl CodeGen {
                     value: v,
                     witness_annotation: _,
                 } => {
+                    
                     emitter.push_op(bytecode::OpCode::WriteWitness {
                         val: layouter.get_value(*v),
                     });
@@ -588,6 +589,20 @@ impl CodeGen {
                         stride: layouter
                             .type_size(&type_info.get_value_type(*arr).get_array_element()),
                     });
+                }
+                ssa::OpCode::SlicePush {
+                    result: r,
+                    slice: sl,
+                    values: _vals,
+                    dir: _,
+                } => {
+                    panic!("SlicePush bytecode opcode not yet implemented");
+                }
+                ssa::OpCode::SliceLen {
+                    result: r,
+                    slice: sl,
+                } => {
+                    panic!("SliceLen bytecode opcode not yet implemented");
                 }
                 ssa::OpCode::MkSeq {
                     result: r,
@@ -786,6 +801,9 @@ impl CodeGen {
                     emitter.push_op(bytecode::OpCode::Drngchk8Field {
                         val: layouter.get_value(keys[0]),
                     });
+                }
+                ssa::OpCode::Todo { payload, .. } => {
+                    panic!("Todo opcode encountered in Codegen: {}", payload);
                 }
                 other => panic!("Unsupported instruction: {:?}", other),
             }

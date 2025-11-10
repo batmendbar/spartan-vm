@@ -151,6 +151,9 @@ impl DCE {
                                 worklist.push(WorkItem::LiveInstruction(*block_id, i));
                             }
                         }
+                        OpCode::Todo { .. } => {
+                            worklist.push(WorkItem::LiveInstruction(*block_id, i));
+                        }
                         OpCode::Load { .. }
                         | OpCode::BinaryArithOp { .. }
                         | OpCode::Cmp { .. }
@@ -158,6 +161,8 @@ impl DCE {
                         | OpCode::Select { .. }
                         | OpCode::ArrayGet { .. }
                         | OpCode::ArraySet { .. }
+                        | OpCode::SlicePush { .. }
+                        | OpCode::SliceLen { .. }
                         | OpCode::MkSeq { .. }
                         | OpCode::Cast { .. }
                         | OpCode::Truncate { .. }

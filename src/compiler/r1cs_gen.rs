@@ -5,8 +5,8 @@ use crate::compiler::{
         symbolic_executor::{self, SymbolicExecutor},
         types::TypeInfo,
     },
-    ir::r#type::{Type, TypeExpr},
-    ssa::{BinaryArithOpKind, BlockId, CmpKind, FunctionId, MemOp, Radix, SSA},
+    ir::r#type::{CommutativeMonoid, Type, TypeExpr},
+    ssa::{BinaryArithOpKind, BlockId, CmpKind, FunctionId, MemOp, Radix, SSA, SliceOpDir},
 };
 use ark_ff::{AdditiveGroup, BigInt, BigInteger, Field, PrimeField};
 use itertools::Itertools;
@@ -20,12 +20,19 @@ use tracing::{error, instrument, warn};
 //     LookupValueInverseAux(usize),
 // }
 
+type LC = Vec<(usize, crate::compiler::Field)>;
+
+#[derive(Clone, Debug)]
+struct ArrayData {
+    table_id: Option<usize>,
+    data: Vec<Value>,
+}
+
 #[derive(Clone, Debug)]
 pub enum Value {
     Const(ark_bn254::Fr),
-    WitnessVar(usize),
-    Arith(BinaryArithOpKind, Rc<Value>, Rc<Value>),
-    Array(Rc<Vec<Value>>),
+    LC(LC),
+    Array(Rc<RefCell<ArrayData>>),
     Ptr(Rc<RefCell<Value>>),
     Invalid,
 }
@@ -34,33 +41,57 @@ impl Value {
     pub fn add(&self, other: &Value) -> Value {
         match (self, other) {
             (Value::Const(lhs), Value::Const(rhs)) => Value::Const(lhs + rhs),
-            (lhs, rhs) => Value::Arith(
-                BinaryArithOpKind::Add,
-                Rc::new(lhs.clone()),
-                Rc::new(rhs.clone()),
-            ),
+            (_, _) => {
+                let lhs = self.expect_linear_combination();
+                let rhs = other.expect_linear_combination();
+                let mut lhs_i = 0;
+                let mut rhs_i = 0;
+                let mut result = Vec::new();
+                while lhs_i < lhs.len() && rhs_i < rhs.len() {
+                    if lhs[lhs_i].0 == rhs[rhs_i].0 {
+                        let r = lhs[lhs_i].1 + rhs[rhs_i].1;
+                        if r != ark_bn254::Fr::ZERO {
+                            result.push((lhs[lhs_i].0, r));
+                        }
+                        lhs_i += 1;
+                        rhs_i += 1;
+                    } else if lhs[lhs_i].0 < rhs[rhs_i].0 {
+                        result.push(lhs[lhs_i]);
+                        lhs_i += 1;
+                    } else {
+                        result.push(rhs[rhs_i]);
+                        rhs_i += 1;
+                    }
+                }
+                while lhs_i < lhs.len() {
+                    result.push(lhs[lhs_i]);
+                    lhs_i += 1;
+                }
+                while rhs_i < rhs.len() {
+                    result.push(rhs[rhs_i]);
+                    rhs_i += 1;
+                }
+                Value::LC(result)
+            }
+        }
+    }
+
+    fn neg(&self) -> Value {
+        match self {
+            Value::Const(c) => Value::Const(-*c),
+            Value::LC(lc) => Value::LC(lc.iter().map(|(i, c)| (*i, -*c)).collect()),
+            _ => panic!("expected linear combination"),
         }
     }
 
     pub fn sub(&self, other: &Value) -> Value {
-        match (self, other) {
-            (Value::Const(lhs), Value::Const(rhs)) => Value::Const(lhs - rhs),
-            (lhs, rhs) => Value::Arith(
-                BinaryArithOpKind::Sub,
-                Rc::new(lhs.clone()),
-                Rc::new(rhs.clone()),
-            ),
-        }
+        self.add(&other.neg())
     }
 
     pub fn div(&self, other: &Value) -> Value {
         match (self, other) {
             (Value::Const(lhs), Value::Const(rhs)) => Value::Const(lhs / rhs),
-            (lhs, rhs) => Value::Arith(
-                BinaryArithOpKind::Div,
-                Rc::new(lhs.clone()),
-                Rc::new(rhs.clone()),
-            ),
+            (_, _) => panic!("expected constant"),
         }
     }
 
@@ -74,18 +105,24 @@ impl Value {
     pub fn expect_u32(&self) -> u32 {
         match self {
             Value::Const(c) => c.into_bigint().to_string().parse().unwrap(),
-            _ => panic!("expected u32"),
+            r => panic!("expected u32, got {:?}", r),
         }
     }
 
     pub fn mul(&self, other: &Value) -> Value {
         match (self, other) {
             (Value::Const(lhs), Value::Const(rhs)) => Value::Const(lhs * rhs),
-            (lhs, rhs) => Value::Arith(
-                BinaryArithOpKind::Mul,
-                Rc::new(lhs.clone()),
-                Rc::new(rhs.clone()),
-            ),
+            (Value::Const(c), Value::LC(lc)) | (Value::LC(lc), Value::Const(c)) => {
+                if *c == ark_bn254::Fr::ZERO {
+                    return Value::Const(ark_bn254::Fr::ZERO);
+                }
+                let mut result = Vec::new();
+                for (i, cl) in lc.iter() {
+                    result.push((*i, *c * *cl));
+                }
+                Value::LC(result)
+            }
+            (_, _) => panic!("expected constant or linear combination and constant"),
         }
     }
 
@@ -106,7 +143,7 @@ impl Value {
         }
     }
 
-    pub fn expect_array(&self) -> Rc<Vec<Value>> {
+    pub fn expect_array(&self) -> Rc<RefCell<ArrayData>> {
         match self {
             Value::Array(array) => array.clone(),
             _ => panic!("expected array"),
@@ -114,42 +151,11 @@ impl Value {
     }
 
     pub fn expect_linear_combination(&self) -> Vec<(usize, ark_bn254::Fr)> {
-        let first = match self {
+        match self {
             Value::Const(c) => vec![(0, *c)],
-            Value::Arith(BinaryArithOpKind::Mul, l, r) => match (&**l, &**r) {
-                (Value::Const(c), other) | (other, Value::Const(c)) => {
-                    let mut r = other.expect_linear_combination();
-                    for (_, cx) in r.iter_mut() {
-                        *cx *= *c;
-                    }
-                    r
-                }
-                _ => panic!("expected linear combination, got arb mul"),
-            },
-            Value::Arith(BinaryArithOpKind::Add, l, r) => {
-                let mut l = l.expect_linear_combination();
-                let r = r.expect_linear_combination();
-                l.extend(r);
-                l
-            }
-            Value::Arith(BinaryArithOpKind::Sub, l, r) => {
-                let mut l = l.expect_linear_combination();
-                let r = r.expect_linear_combination();
-                let r_negated: Vec<_> = r.iter().map(|(i, c)| (*i, -*c)).collect();
-                l.extend(r_negated);
-                l
-            }
-            Value::WitnessVar(i) => vec![(*i, ark_bn254::Fr::ONE)],
-            _ => panic!("expected linear combination"),
-        };
-        first
-            .into_iter()
-            .sorted_by_key(|(i, _)| *i)
-            .chunk_by(|(i, _)| *i)
-            .into_iter()
-            .map(|(var, coeffs)| (var, coeffs.map(|(_, c)| c).sum()))
-            .filter(|(_, c)| *c != ark_bn254::Fr::ZERO)
-            .collect()
+            Value::LC(lc) => lc.clone(),
+            _ => panic!("expected constant or linear combination"),
+        }
     }
 
     pub fn eq(&self, other: &Value) -> Value {
@@ -161,9 +167,14 @@ impl Value {
             Value::Const(ark_bn254::Fr::ZERO)
         }
     }
-}
 
-type LC = Vec<(usize, crate::compiler::Field)>;
+    pub fn mk_array(data: Vec<Value>) -> Value {
+        Value::Array(Rc::new(RefCell::new(ArrayData {
+            table_id: None,
+            data,
+        })))
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct R1C {
@@ -248,6 +259,7 @@ impl<V: Clone> symbolic_executor::Context<Value, V> for R1CGen {
         match target {
             super::ssa::LookupTarget::Rangecheck(i) => {
                 // TODO this will become table resolution logic eventually
+                assert!(i == 8, "TODO: support other rangecheck sizes");
                 if self.tables.is_empty() {
                     self.tables.push(Table::Range(i as u64))
                 } else {
@@ -266,8 +278,80 @@ impl<V: Clone> symbolic_executor::Context<Value, V> for R1CGen {
                     elements: els,
                 });
             }
-            super::ssa::LookupTarget::Array(_) => todo!("lookups from arrays"),
+            super::ssa::LookupTarget::DynRangecheck(v) => {
+                // TODO this will become table resolution logic eventually
+                let v = v.expect_u32();
+                assert!(v == 256, "TODO: support other rangecheck sizes");
+                let i = 8;
+                if self.tables.is_empty() {
+                    self.tables.push(Table::Range(i as u64))
+                } else {
+                    match self.tables[0] {
+                        Table::Range(i1) => assert_eq!(i1, i as u64, "unsupported"),
+                        Table::OfElems(_) => panic!("unsupported"),
+                    }
+                }
+                let els = keys
+                    .into_iter()
+                    .chain(results.into_iter())
+                    .map(|e| e.expect_linear_combination())
+                    .collect();
+                self.lookups.push(LookupConstraint {
+                    table_id: 0,
+                    elements: els,
+                });
+            }
+            super::ssa::LookupTarget::Array(arr) => {
+                let arr = arr.expect_array();
+                let table_id = if arr.borrow().table_id.is_none() {
+                    let elems = arr
+                        .borrow()
+                        .data
+                        .iter()
+                        .map(|e| e.expect_linear_combination())
+                        .collect();
+                    self.tables.push(Table::OfElems(elems));
+                    let idx = self.tables.len() - 1;
+                    arr.borrow_mut().table_id = Some(idx);
+                    idx
+                } else {
+                    arr.borrow().table_id.unwrap()
+                };
+                let els = keys
+                    .into_iter()
+                    .chain(results.into_iter())
+                    .map(|e| e.expect_linear_combination())
+                    .collect();
+                self.lookups.push(LookupConstraint {
+                    table_id,
+                    elements: els,
+                });
+            }
         }
+    }
+
+    fn todo(&mut self, payload: &str, _result_types: &[Type<V>]) -> Vec<Value> {
+        panic!("Todo opcode encountered in R1CSGen: {}", payload);
+    }
+
+    fn slice_push(&mut self, slice: &Value, values: &[Value], dir: SliceOpDir) -> Value {
+        match dir {
+            SliceOpDir::Front => {
+                let mut r = values.to_vec();
+                r.extend(slice.expect_array().borrow().data.iter().map(|v| v.clone()));
+                Value::mk_array(r)
+            }
+            SliceOpDir::Back => {
+                let mut r = slice.expect_array().borrow().data.clone();
+                r.extend(values.iter().map(|v| v.clone()));
+                Value::mk_array(r)
+            }
+        }
+    }
+
+    fn slice_len(&mut self, slice: &Value) -> Value {
+        let array = slice.expect_array();
+        Value::Const(ark_bn254::Fr::from(array.borrow().data.len() as u128))
     }
 }
 
@@ -311,9 +395,8 @@ impl<V: Clone> symbolic_executor::Value<R1CGen, V> for Value {
     }
 
     fn array_get(&self, index: &Self, _out_type: &Type<V>, _ctx: &mut R1CGen) -> Self {
-        let array = self.expect_array();
         let index = index.expect_u32();
-        let value = array[index as usize].clone();
+        let value = self.expect_array().borrow().data[index as usize].clone();
         value
     }
 
@@ -326,9 +409,9 @@ impl<V: Clone> symbolic_executor::Value<R1CGen, V> for Value {
     ) -> Self {
         let array = self.expect_array();
         let index = index.expect_u32();
-        let mut new_array = array.as_ref().clone();
+        let mut new_array = array.borrow().data.clone();
         new_array[index as usize] = value.clone();
-        Value::Array(Rc::new(new_array))
+        Value::mk_array(new_array)
     }
 
     fn truncate(&self, _from: usize, to: usize, _out_type: &Type<V>, _ctx: &mut R1CGen) -> Self {
@@ -395,7 +478,7 @@ impl<V: Clone> symbolic_executor::Value<R1CGen, V> for Value {
             };
             bit_values.push(bit_value);
         }
-        Value::Array(Rc::new(bit_values))
+        Value::mk_array(bit_values)
     }
 
     fn not(&self, out_type: &Type<V>, _ctx: &mut R1CGen) -> Self {
@@ -424,7 +507,7 @@ impl<V: Clone> symbolic_executor::Value<R1CGen, V> for Value {
         _seq_type: super::ssa::SeqType,
         _elem_type: &Type<V>,
     ) -> Self {
-        Value::Array(Rc::new(a))
+        Value::mk_array(a)
     }
 
     fn alloc(_ctx: &mut R1CGen) -> Self {
@@ -453,12 +536,12 @@ impl<V: Clone> symbolic_executor::Value<R1CGen, V> for Value {
 
     fn write_witness(&self, _tp: Option<&Type<V>>, ctx: &mut R1CGen) -> Self {
         let witness_var = ctx.next_witness();
-        Value::WitnessVar(witness_var)
+        Value::LC(vec![(witness_var, ark_bn254::Fr::ONE)])
     }
 
     fn fresh_witness(ctx: &mut R1CGen) -> Self {
         let witness_var = ctx.next_witness();
-        Value::WitnessVar(witness_var)
+        Value::LC(vec![(witness_var, ark_bn254::Fr::ONE)])
     }
 
     fn mem_op(&self, _kind: MemOp, _ctx: &mut R1CGen) {}
@@ -637,7 +720,7 @@ impl R1CGen {
     }
 
     #[instrument(skip_all, name = "R1CGen::run")]
-    pub fn run<V: Clone>(&mut self, ssa: &SSA<V>, type_info: &TypeInfo<V>) {
+    pub fn run<V: Clone + CommutativeMonoid>(&mut self, ssa: &SSA<V>, type_info: &TypeInfo<V>) {
         let entry_point = ssa.get_main_id();
         let params = ssa.get_function(entry_point).get_param_types();
         let mut main_params = vec![];
@@ -665,14 +748,14 @@ impl R1CGen {
 
     fn initialize_main_input<V: Clone>(&mut self, tp: &Type<V>) -> Value {
         match &tp.expr {
-            TypeExpr::U(_) => Value::WitnessVar(self.next_witness()),
-            TypeExpr::Field => Value::WitnessVar(self.next_witness()),
+            TypeExpr::U(_) => Value::LC(vec![(self.next_witness(), ark_bn254::Fr::ONE)]),
+            TypeExpr::Field => Value::LC(vec![(self.next_witness(), ark_bn254::Fr::ONE)]),
             TypeExpr::Array(tp, size) => {
                 let mut result = vec![];
                 for _ in 0..*size {
                     result.push(self.initialize_main_input(tp));
                 }
-                Value::Array(Rc::new(result))
+                Value::mk_array(result)
             }
             _ => panic!("unexpected main params"),
         }
@@ -815,24 +898,55 @@ impl R1CGen {
 
         // lookups init
         for lookup in self.lookups.into_iter() {
-            if lookup.elements.len() >= 2 {
-                todo!("wide tables");
-            }
+            // if lookup.elements.len() >= 2 {
+            //     todo!("wide tables");
+            // }
 
-            let y = witness_layout.next_lookups_data();
-            let mut b = vec![(alpha, ark_bn254::Fr::ONE)];
-            for (w, coeff) in lookup.elements[0].iter() {
-                b.push((*w, -*coeff));
-            }
-            result.push(R1C {
-                a: vec![(y, ark_bn254::Fr::ONE)],
-                b,
-                c: vec![(0, ark_bn254::Fr::ONE)],
-            });
+            let y_wit = match lookup.elements.len() {
+                1 => {
+                    let y = witness_layout.next_lookups_data();
+                    let mut b = vec![(alpha, ark_bn254::Fr::ONE)];
+                    for (w, coeff) in lookup.elements[0].iter() {
+                        b.push((*w, -*coeff));
+                    }
+                    result.push(R1C {
+                        a: vec![(y, ark_bn254::Fr::ONE)],
+                        b,
+                        c: vec![(0, ark_bn254::Fr::ONE)],
+                    });
+                    y
+                }
+                2 => {
+                    let x = witness_layout.next_lookups_data();
+                    let y = witness_layout.next_lookups_data();
+                    result.push(R1C {
+                        a: vec![(beta, crate::compiler::Field::ONE)],
+                        b: lookup.elements[1].clone(),
+                        c: vec![(x, -crate::compiler::Field::ONE)],
+                    });
+
+                    result.push(R1C {
+                        a: vec![(y, ark_bn254::Fr::ONE)],
+                        b: lookup.elements[0].clone(),
+                        c: vec![(x, -crate::compiler::Field::ONE)],
+                    });
+                    let mut b = vec![(alpha, ark_bn254::Fr::ONE), (x, -crate::compiler::Field::ONE)];
+                    for (w, coeff) in lookup.elements[0].iter() {
+                        b.push((*w, -*coeff));
+                    }
+                    result.push(R1C {
+                        a: vec![(y, ark_bn254::Fr::ONE)],
+                        b,
+                        c: vec![(0, ark_bn254::Fr::ONE)],
+                    });
+                    y
+                }
+                _ => panic!("unsupported lookup width {}", lookup.elements.len()),
+            };
 
             result[table_infos[lookup.table_id].sum_constraint_idx]
                 .c
-                .push((y, ark_bn254::Fr::ONE));
+                .push((y_wit, ark_bn254::Fr::ONE));
         }
 
         constraints_layout.lookups_data_size =
@@ -973,7 +1087,7 @@ impl R1CS {
             }
         }
         if wrongs > 0 {
-            error!("{} out of {} wrong derivatives", wrongs, 3*a.len());
+            error!("{} out of {} wrong derivatives", wrongs, 3 * a.len());
             return false;
         }
         return true;

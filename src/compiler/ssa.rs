@@ -4,6 +4,7 @@ use crate::compiler::{
 };
 use itertools::Itertools;
 use std::{collections::HashMap, fmt::Display};
+use crate::compiler::taint_analysis::ConstantTaint;
 
 #[derive(Copy, Clone, PartialEq, Eq, Hash, Debug)]
 pub struct ValueId(pub u64);
@@ -47,8 +48,15 @@ impl<'a> LocalFunctionAnnotator<'a> {
 }
 
 #[derive(Clone)]
+pub enum GlobalDef {
+    Const(Const),
+    Array(Vec<usize>, Type<Empty>),
+}
+
+#[derive(Clone)]
 pub struct SSA<V> {
     functions: HashMap<FunctionId, Function<V>>,
+    globals: Vec<GlobalDef>,
     main_id: FunctionId,
     next_function_id: u64,
 }
@@ -64,6 +72,7 @@ where
         functions.insert(main_id, main_function);
         SSA {
             functions,
+            globals: Vec::new(),
             main_id,
             next_function_id: 1,
         }
@@ -73,6 +82,7 @@ where
         (
             SSA {
                 functions: HashMap::new(),
+                globals: self.globals,
                 main_id: self.main_id,
                 next_function_id: self.next_function_id,
             },
@@ -141,6 +151,14 @@ where
 
     pub fn get_function_ids(&self) -> impl Iterator<Item = FunctionId> {
         self.functions.keys().copied()
+    }
+
+    pub fn set_globals(&mut self, globals: Vec<GlobalDef>) {
+        self.globals = globals;
+    }
+
+    pub fn get_globals(&self) -> &[GlobalDef] {
+        &self.globals
     }
 }
 
@@ -359,6 +377,19 @@ impl<V: Clone> Function<V> {
     pub fn push_field_const(&mut self, value: ark_bn254::Fr) -> ValueId {
         self.push_const(Const::Field(value))
     }
+
+
+    pub fn push_cmp(&mut self, block_id: BlockId, lhs: ValueId, rhs: ValueId, kind: CmpKind) -> ValueId {
+        let value_id = ValueId(self.next_value);
+        self.next_value += 1;
+        self.blocks
+            .get_mut(&block_id)
+            .unwrap()
+            .instructions
+            .push(OpCode::Cmp { kind, result: value_id, lhs, rhs });
+        value_id
+    }
+
     pub fn push_eq(&mut self, block_id: BlockId, lhs: ValueId, rhs: ValueId) -> ValueId {
         let value_id = ValueId(self.next_value);
         self.next_value += 1;
@@ -595,6 +626,46 @@ impl<V: Clone> Function<V> {
         value_id
     }
 
+    pub fn push_slice_push(
+        &mut self,
+        block_id: BlockId,
+        slice: ValueId,
+        values: Vec<ValueId>,
+        dir: SliceOpDir,
+    ) -> ValueId {
+        let value_id = ValueId(self.next_value);
+        self.next_value += 1;
+        self.blocks
+            .get_mut(&block_id)
+            .unwrap()
+            .instructions
+            .push(OpCode::SlicePush {
+                result: value_id,
+                slice: slice,
+                values: values,
+                dir: dir,
+            });
+        value_id
+    }
+
+    pub fn push_slice_len(
+        &mut self,
+        block_id: BlockId,
+        slice: ValueId,
+    ) -> ValueId {
+        let value_id = ValueId(self.next_value);
+        self.next_value += 1;
+        self.blocks
+            .get_mut(&block_id)
+            .unwrap()
+            .instructions
+            .push(OpCode::SliceLen {
+                result: value_id,
+                slice: slice,
+            });
+        value_id
+    }
+
     pub fn push_mk_array(
         &mut self,
         block_id: BlockId,
@@ -748,6 +819,14 @@ impl<V: Clone> Function<V> {
                 result_type: typ,
             });
         value
+    }
+
+    pub fn push_todo(&mut self, block_id: BlockId, payload: String, results: Vec<ValueId>, result_types: Vec<Type<V>>) {
+        self.blocks
+            .get_mut(&block_id)
+            .unwrap()
+            .instructions
+            .push(OpCode::Todo { payload, results, result_types });
     }
 
     // pub fn push_constrain(&mut self, block_id: BlockId, a: ValueId, b: ValueId, c: ValueId) {
@@ -999,6 +1078,12 @@ pub enum Endianness {
     Little,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SliceOpDir {
+    Front,
+    Back,
+}
+
 impl Display for CastTarget {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -1051,6 +1136,7 @@ pub enum DMatrix {
 #[derive(Debug, Clone, Copy)]
 pub enum LookupTarget<V> {
     Rangecheck(u8),
+    DynRangecheck(V),
     Array(V),
 }
 
@@ -1133,6 +1219,16 @@ pub enum OpCode<V> {
         index: ValueId,
         value: ValueId,
     },
+    SlicePush {
+        dir: SliceOpDir,
+        result: ValueId,
+        slice: ValueId,
+        values: Vec<ValueId>,
+    },
+    SliceLen {
+        result: ValueId,
+        slice: ValueId,
+    },
     Select {
         result: ValueId,
         cond: ValueId,
@@ -1210,6 +1306,11 @@ pub enum OpCode<V> {
         result: ValueId,
         offset: u64,
         result_type: Type<V>,
+    },
+    Todo {
+        payload: String,
+        results: Vec<ValueId>,
+        result_types: Vec<Type<V>>,
     },
 }
 
@@ -1344,6 +1445,37 @@ impl<V: Display + Clone> OpCode<V> {
                     element.0
                 )
             }
+            OpCode::SlicePush {
+                dir,
+                result,
+                slice,
+                values,
+            } => {
+                let dir_str = match dir {
+                    SliceOpDir::Front => "front",
+                    SliceOpDir::Back => "back",
+                };
+                let values_str = values.iter().map(|v| format!("v{}", v.0)).join(", ");
+                format!(
+                    "v{}{} = slice_push_{}(v{}, [{}])",
+                    result.0,
+                    annotate(value_annotator, *result),
+                    dir_str,
+                    slice.0,
+                    values_str
+                )
+            }
+            OpCode::SliceLen {
+                result,
+                slice,
+            } => {
+                format!(
+                    "v{}{} = slice_len(v{})",
+                    result.0,
+                    annotate(value_annotator, *result),
+                    slice.0
+                )
+            }
             OpCode::Select {
                 result,
                 cond,
@@ -1394,6 +1526,7 @@ impl<V: Display + Clone> OpCode<V> {
                 let results_str = results.iter().map(|v| format!("v{}", v.0)).join(", ");
                 let target_str = match target {
                     LookupTarget::Rangecheck(n) => format!("rngchk({})", n),
+                    LookupTarget::DynRangecheck(v) => format!("rngchk(_ < v{})", v.0),
                     LookupTarget::Array(arr) => format!("v{}", arr.0),
                 };
                 format!(
@@ -1429,6 +1562,7 @@ impl<V: Display + Clone> OpCode<V> {
                 let results_str = results.iter().map(|v| format!("v{}", v.0)).join(", ");
                 let target_str = match target {
                     LookupTarget::Rangecheck(n) => format!("rngchk({})", n),
+                    LookupTarget::DynRangecheck(v) => format!("rngchk(_ < v{})", v.0),
                     LookupTarget::Array(arr) => format!("v{}", arr.0),
                 };
                 format!(
@@ -1584,6 +1718,13 @@ impl<V: Display + Clone> OpCode<V> {
                     typ
                 )
             }
+            OpCode::Todo { payload, results, result_types } => {
+                let results_str = results.iter()
+                    .zip(result_types.iter())
+                    .map(|(r, tp)| format!("v{}: {}", r.0, tp))
+                    .join(", ");
+                format!("todo(\"{}\", [{}])", payload, results_str)
+            }
         }
     }
 }
@@ -1650,6 +1791,21 @@ impl<V> OpCode<V> {
                 index: c,
                 value: d,
             } => vec![a, b, c, d].into_iter(),
+            Self::SlicePush {
+                dir: _,
+                result: a,
+                slice: b,
+                values: c,
+            } => {
+                let mut ret_vec = vec![a, b];
+                let values_vec = c.iter_mut().collect::<Vec<_>>();
+                ret_vec.extend(values_vec);
+                ret_vec.into_iter()
+            }
+            Self::SliceLen {
+                result: a,
+                slice: b,
+            } => vec![a, b].into_iter(),
             Self::AssertR1C { a, b, c } | Self::Constrain { a, b, c } => vec![a, b, c].into_iter(),
             Self::Store { ptr: a, value: b }
             | Self::Load { result: a, ptr: b }
@@ -1691,6 +1847,9 @@ impl<V> OpCode<V> {
                 let mut ret_vec = vec![];
                 match target {
                     LookupTarget::Rangecheck(_) => {}
+                    LookupTarget::DynRangecheck(v) => {
+                        ret_vec.push(v);
+                    }
                     LookupTarget::Array(arr) => {
                         ret_vec.push(arr);
                     }
@@ -1750,6 +1909,10 @@ impl<V> OpCode<V> {
                 offset: _,
                 result_type: _,
             } => vec![r].into_iter(),
+            Self::Todo { results, .. } => {
+                let ret_vec: Vec<&mut ValueId> = results.iter_mut().collect();
+                ret_vec.into_iter()
+            },
         }
     }
 
@@ -1793,6 +1956,21 @@ impl<V> OpCode<V> {
                 index: c,
                 value: d,
             } => vec![b, c, d].into_iter(),
+            Self::SlicePush {
+                dir: _,
+                result: _,
+                slice: b,
+                values: c,
+            } => {
+                let mut ret_vec = vec![b];
+                let values_vec: Vec<&mut ValueId> = c.iter_mut().collect();
+                ret_vec.extend(values_vec);
+                ret_vec.into_iter()
+            }
+            Self::SliceLen {
+                result: _,
+                slice: b,
+            } => vec![b].into_iter(),
             Self::AssertEq { lhs: b, rhs: c }
             | Self::Store { ptr: b, value: c }
             | Self::BumpD {
@@ -1894,6 +2072,9 @@ impl<V> OpCode<V> {
                 let mut ret_vec = vec![];
                 match target {
                     LookupTarget::Rangecheck(_) => {}
+                    LookupTarget::DynRangecheck(v) => {
+                        ret_vec.push(v);
+                    }
                     LookupTarget::Array(arr) => {
                         ret_vec.push(arr);
                     }
@@ -1902,6 +2083,7 @@ impl<V> OpCode<V> {
                 ret_vec.extend(results);
                 ret_vec.into_iter()
             }
+            Self::Todo { .. } => vec![].into_iter(),
         }
     }
 
@@ -1940,6 +2122,20 @@ impl<V> OpCode<V> {
                 index: c,
                 value: d,
             } => vec![b, c, d].into_iter(),
+            Self::SlicePush {
+                dir: _,
+                result: _,
+                slice: b,
+                values: c,
+            } => {
+                let mut ret_vec = vec![b];
+                ret_vec.extend(c.iter());
+                ret_vec.into_iter()
+            }
+            Self::SliceLen {
+                result: _,
+                slice: b,
+            } => vec![b].into_iter(),
             Self::AssertEq { lhs: b, rhs: c }
             | Self::Store { ptr: b, value: c }
             | Self::BumpD {
@@ -2046,6 +2242,9 @@ impl<V> OpCode<V> {
                 let mut ret_vec = vec![];
                 match target {
                     LookupTarget::Rangecheck(_) => {}
+                    LookupTarget::DynRangecheck(v) => {
+                        ret_vec.push(v);
+                    }
                     LookupTarget::Array(arr) => {
                         ret_vec.push(arr);
                     }
@@ -2054,6 +2253,7 @@ impl<V> OpCode<V> {
                 ret_vec.extend(results);
                 ret_vec.into_iter()
             }
+            Self::Todo { .. } => vec![].into_iter(),
         }
     }
 
@@ -2090,6 +2290,16 @@ impl<V> OpCode<V> {
                 array: _,
                 index: _,
                 value: _,
+            }
+            | Self::SlicePush {
+                dir: _,
+                result: r,
+                slice: _,
+                values: _,
+            }
+            | Self::SliceLen {
+                result: r,
+                slice: _,
             }
             | Self::Load { result: r, ptr: _ }
             | Self::MkSeq {
@@ -2180,6 +2390,10 @@ impl<V> OpCode<V> {
                 result_type: _,
             } => vec![r].into_iter(),
             Self::Lookup { .. } | Self::DLookup { .. } => vec![].into_iter(),
+            Self::Todo { results, .. } => {
+                let ret_vec: Vec<&ValueId> = results.iter().collect();
+                ret_vec.into_iter()
+            },
         }
     }
 }
@@ -2207,6 +2421,136 @@ impl Terminator {
                 let values_str = values.iter().map(|v| format!("v{}", v.0)).join(", ");
                 format!("return {}", values_str)
             }
+        }
+    }
+}
+
+impl OpCode<ConstantTaint> {
+    pub fn mk_array_get(result: ValueId, array: ValueId, index: ValueId) -> OpCode<ConstantTaint> {
+        OpCode::ArrayGet {
+            result,
+            array,
+            index,
+        }
+    }
+
+    pub fn mk_cast_to_field(result: ValueId, value: ValueId) -> OpCode<ConstantTaint> {
+        OpCode::Cast {
+            result,
+            value,
+            target: CastTarget::Field,
+        }
+    }
+
+    pub fn mk_write_witness(result: ValueId, value_id: ValueId) -> OpCode<ConstantTaint> {
+        OpCode::WriteWitness {
+            result: Some(result),
+            value: value_id,
+            witness_annotation: ConstantTaint::Witness,
+        }
+    }
+
+    pub fn mk_lookup_rngchk_8(value: ValueId) -> OpCode<ConstantTaint> {
+        OpCode::Lookup {
+            target: LookupTarget::Rangecheck(8),
+            keys: vec![value],
+            results: vec![],
+        }
+    }
+
+
+    pub fn mk_lookup_rngchk(target: LookupTarget<ValueId>, value: ValueId) -> OpCode<ConstantTaint> {
+        OpCode::Lookup {
+            target,
+            keys: vec![value],
+            results: vec![],
+        }
+    }
+
+    pub fn mk_mul(result: ValueId, lhs: ValueId, rhs: ValueId) -> OpCode<ConstantTaint> {
+        OpCode::BinaryArithOp {
+            kind: BinaryArithOpKind::Mul,
+            result,
+            lhs,
+            rhs,
+        }
+    }
+
+    pub fn mk_add(result: ValueId, lhs: ValueId, rhs: ValueId) -> OpCode<ConstantTaint> {
+        OpCode::BinaryArithOp {
+            kind: BinaryArithOpKind::Add,
+            result,
+            lhs,
+            rhs,
+        }
+    }
+
+    pub fn mk_lookup_arr(array: ValueId, index: ValueId, result: ValueId) -> OpCode<ConstantTaint> {
+        OpCode::Lookup {
+            target: LookupTarget::Array(array),
+            keys: vec![index],
+            results: vec![result],
+        }
+    }
+
+    pub fn mk_cast_to(result: ValueId, target: CastTarget, value: ValueId) -> OpCode<ConstantTaint> {
+        OpCode::Cast {
+            result,
+            value,
+            target,
+        }
+    }
+
+    pub fn mk_constrain(a: ValueId, b: ValueId, c: ValueId) -> OpCode<ConstantTaint> {
+        OpCode::Constrain {
+            a,
+            b,
+            c,
+        }
+    }
+
+    pub fn mk_sub(result: ValueId, lhs: ValueId, rhs: ValueId) -> OpCode<ConstantTaint> {
+        OpCode::BinaryArithOp {
+            kind: BinaryArithOpKind::Sub,
+            result,
+            lhs,
+            rhs,
+        }
+    }
+
+    pub fn mk_div(result: ValueId, lhs: ValueId, rhs: ValueId) -> OpCode<ConstantTaint> {
+        OpCode::BinaryArithOp {
+            kind: BinaryArithOpKind::Div,
+            result,
+            lhs,
+            rhs,
+        }
+    }
+
+    pub fn mk_eq(result: ValueId, lhs: ValueId, rhs: ValueId) -> OpCode<ConstantTaint> {
+        OpCode::Cmp {
+            kind: CmpKind::Eq,
+            result,
+            lhs,
+            rhs,
+        }
+    }
+
+    pub fn mk_and(result: ValueId, lhs: ValueId, rhs: ValueId) -> OpCode<ConstantTaint> {
+        OpCode::BinaryArithOp {
+            kind: BinaryArithOpKind::And,
+            result,
+            lhs,
+            rhs,
+        }
+    }
+
+    pub fn mk_lt(result: ValueId, lhs: ValueId, rhs: ValueId) -> OpCode<ConstantTaint> {
+        OpCode::Cmp {
+            kind: CmpKind::Lt,
+            result,
+            lhs,
+            rhs,
         }
     }
 }
